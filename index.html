@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PingDrop — Peer-to-Peer File Sharing</title>
-    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js" onerror="this.onerror=null;this.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.2/dist/peerjs.min.js'"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -868,6 +868,7 @@ const MAX_PARALLEL = 3;
 const MAX_HISTORY = 50;
 const RECONNECT_DELAY_MS = 2000;
 const MAX_RECONNECT_ATTEMPTS = 5;
+const CONNECTION_TIMEOUT_MS = 20000;
 const ICE_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -876,9 +877,12 @@ const PEER_CONFIG = { debug: 0, config: { iceServers: ICE_SERVERS } };
 
 // ─── STATE ───────────────────────────────────────────────────────────────────
 let senderPeer = null;
+let senderOpenTimeout = null;
 let receiverPeer = null;
 let senderConnections = new Map();
 let receiverConnection = null;
+let receiverConnectionTimeout = null;
+let receiverConnectionAttempt = 0;
 
 let selectedFiles = [];
 let senderRequestQueues = new Map();
@@ -1112,6 +1116,8 @@ function removeFile(index) {
 // ─── SENDER PEER ──────────────────────────────────────────────────────────────
 startSessionBtn.addEventListener('click', startSession);
 restartSessionBtn.addEventListener('click', () => {
+    if (senderOpenTimeout) clearTimeout(senderOpenTimeout);
+    senderOpenTimeout = null;
     if (senderPeer && !senderPeer.destroyed) senderPeer.destroy();
     senderPeer = null;
     senderConnections.clear();
@@ -1128,11 +1134,39 @@ function startSession() {
     startSessionBtn.disabled = true;
     startSessionBtn.innerHTML = `<svg viewBox="0 0 24 24" style="animation:spin 1s linear infinite"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"/></svg> Starting...`;
 
+    if (typeof Peer !== 'function') {
+        startSessionBtn.disabled = false;
+        startSessionBtn.innerHTML = `<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Start sharing session`;
+        showToast('Peer connection library failed to load. Refresh the page and try again.', 'error');
+        return;
+    }
+    if (senderOpenTimeout) clearTimeout(senderOpenTimeout);
+
     senderCurrentId = generateId(6);
     senderReconnectAttempts = 0;
 
-    senderPeer = new Peer(senderCurrentId, PEER_CONFIG);
-    senderPeer.on('open', id => {
+    try {
+        senderPeer = new Peer(senderCurrentId, PEER_CONFIG);
+    } catch (err) {
+        startSessionBtn.disabled = false;
+        startSessionBtn.innerHTML = `<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Start sharing session`;
+        showToast(`Could not start sharing session: ${err.message}`, 'error');
+        return;
+    }
+    const peer = senderPeer;
+    senderOpenTimeout = setTimeout(() => {
+        if (senderPeer !== peer) return;
+        senderOpenTimeout = null;
+        senderPeer = null;
+        peer.destroy();
+        startSessionBtn.disabled = false;
+        startSessionBtn.innerHTML = `<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Start sharing session`;
+        showToast('Could not reach the signaling server. Check your connection and try again.', 'error');
+    }, CONNECTION_TIMEOUT_MS);
+    peer.on('open', id => {
+        if (senderPeer !== peer) return;
+        if (senderOpenTimeout) clearTimeout(senderOpenTimeout);
+        senderOpenTimeout = null;
         senderCurrentId = id;
         startSessionBtn.disabled = false;
         startSessionBtn.innerHTML = `<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Start sharing session`;
@@ -1140,12 +1174,17 @@ function startSession() {
         shareIdDisplay.value = id;
         buildQr(id);
         showToast('Session started — share your ID', 'success');
-        setupSenderHandlers(senderPeer);
+        setupSenderHandlers(peer);
     });
-    senderPeer.on('error', err => {
+    peer.on('error', err => {
+        if (senderPeer !== peer) return;
+        if (senderOpenTimeout) clearTimeout(senderOpenTimeout);
+        senderOpenTimeout = null;
         startSessionBtn.disabled = false;
         startSessionBtn.innerHTML = `<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Start sharing session`;
         if (err.type === 'unavailable-id') {
+            peer.destroy();
+            senderPeer = null;
             senderCurrentId = generateId(6);
             showToast('ID taken, trying another...', 'info');
             startSession(); return;
@@ -1380,16 +1419,57 @@ function setReceiverStatus(type, text) {
 function connectToSender() {
     const remoteId = senderIdInput.value.trim();
     if (!remoteId) { showToast('Enter a Share ID', 'error'); return; }
+    const attempt = ++receiverConnectionAttempt;
+    if (receiverConnectionTimeout) clearTimeout(receiverConnectionTimeout);
     if (receiverPeer) { receiverPeer.destroy(); receiverPeer = null; receiverConnection = null; }
 
     receiverReconnectAttempts = 0;
     connectBtn.disabled = true;
     setReceiverStatus('connecting', `Connecting to ${remoteId}…`);
 
-    receiverPeer = new Peer(undefined, PEER_CONFIG);
-    receiverPeer.on('open', () => {
-        receiverConnection = receiverPeer.connect(remoteId, { reliable: true });
-        receiverConnection.on('open', () => {
+    const fail = message => {
+        if (attempt !== receiverConnectionAttempt) return;
+        receiverConnectionAttempt++;
+        if (receiverConnectionTimeout) clearTimeout(receiverConnectionTimeout);
+        receiverConnectionTimeout = null;
+        const peer = receiverPeer;
+        receiverPeer = null;
+        receiverConnection = null;
+        if (peer && !peer.destroyed) peer.destroy();
+        resetConnectBtn();
+        setReceiverStatus('error', message);
+    };
+
+    if (typeof Peer !== 'function') {
+        fail('Peer connection library failed to load. Refresh the page and try again.');
+        return;
+    }
+
+    receiverConnectionTimeout = setTimeout(() => {
+        fail('Connection timed out. Check that the sender is online and the Share ID is correct.');
+    }, CONNECTION_TIMEOUT_MS);
+
+    try {
+        receiverPeer = new Peer(undefined, PEER_CONFIG);
+    } catch (err) {
+        fail(`Could not start connection: ${err.message}`);
+        return;
+    }
+
+    const peer = receiverPeer;
+    peer.on('open', () => {
+        if (attempt !== receiverConnectionAttempt) return;
+        try {
+            receiverConnection = peer.connect(remoteId, { reliable: true });
+        } catch (err) {
+            fail(`Could not connect to sender: ${err.message}`);
+            return;
+        }
+        const connection = receiverConnection;
+        connection.on('open', () => {
+            if (attempt !== receiverConnectionAttempt) return;
+            if (receiverConnectionTimeout) clearTimeout(receiverConnectionTimeout);
+            receiverConnectionTimeout = null;
             connectBtn.disabled = false;
             connectBtn.innerHTML = `<svg viewBox="0 0 24 24" style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2"><polyline points="20 6 9 17 4 12"/></svg> Connected`;
             setReceiverStatus('connected', `Connected to ${remoteId}`);
@@ -1397,25 +1477,29 @@ function connectToSender() {
                 Notification.requestPermission();
             }
         });
-        receiverConnection.on('data', data => handleReceiverData(data));
-        receiverConnection.on('close', () => {
+        connection.on('data', data => {
+            if (attempt === receiverConnectionAttempt) handleReceiverData(data);
+        });
+        connection.on('close', () => {
+            if (attempt !== receiverConnectionAttempt) return;
+            receiverConnection = null;
+            if (receiverConnectionTimeout) clearTimeout(receiverConnectionTimeout);
+            receiverConnectionTimeout = null;
             setReceiverStatus('error', 'Connection closed');
             resetConnectBtn();
         });
-        receiverConnection.on('error', err => {
-            setReceiverStatus('error', `Error: ${err.message}`);
-            resetConnectBtn();
+        connection.on('error', err => {
+            fail(`Connection failed: ${err.message}`);
         });
     });
-    receiverPeer.on('error', err => {
-        connectBtn.disabled = false;
-        resetConnectBtn();
-        if (err.type === 'peer-unavailable') setReceiverStatus('error', 'Sender not found — check the ID');
-        else setReceiverStatus('error', `Error: ${err.type}`);
+    peer.on('error', err => {
+        if (err.type === 'peer-unavailable') fail('Sender not found — check the ID');
+        else fail(`Connection failed: ${err.type || err.message}`);
     });
-    receiverPeer.on('disconnected', () => {
+    peer.on('disconnected', () => {
+        if (attempt !== receiverConnectionAttempt) return;
         reconnectBannerReceive.classList.add('show');
-        tryReceiverReconnect(receiverPeer);
+        tryReceiverReconnect(peer);
     });
 }
 
@@ -1484,7 +1568,7 @@ function handleReceiverData(data) {
             const state = fileChunksCollector[data.name];
             if (state && !state.completed) {
                 state.senderDone = true;
-                if (state.receivedSize >= state.totalSize && state.totalSize > 0) {
+                if ((state.totalSize === 0 && state.receivedSize === 0) || (state.receivedSize >= state.totalSize && state.totalSize > 0)) {
                     finalizeFile(data.name);
                 }
             }
@@ -1734,7 +1818,7 @@ async function finalizeFile(name) {
         const a = document.createElement('a');
         a.href = url; a.download = name;
         document.body.appendChild(a); a.click(); document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
 
         saveHistory(name, state.totalSize);
 
